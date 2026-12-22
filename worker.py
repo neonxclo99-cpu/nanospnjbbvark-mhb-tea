@@ -224,18 +224,15 @@ def replicate_object_storage_s3(local_path, filename, s3_endpoint, access_key, s
         config=Config(s3={'addressing_style': 'path'}, signature_version='s3v4')
     )
     
-    file_size = os.path.getsize(local_path)
-    content_type = "video/mp4"
-    if filename.endswith(".mkv"):
-        content_type = "video/x-matroska"
-    elif filename.endswith(".zip"):
-        content_type = "application/zip"
-        
+    clean_fn = filename.replace('"', "'")
     s3_client.upload_file(
         Filename=local_path,
         Bucket=bucket_name,
         Key=s3_key,
-        ExtraArgs={'ContentType': content_type}
+        ExtraArgs={
+            'ContentType': 'application/octet-stream',
+            'ContentDisposition': f'attachment; filename="{clean_fn}"'
+        }
     )
     
     public_url = f"{s3_endpoint.rstrip('/')}/{bucket_name}/{s3_key}"
