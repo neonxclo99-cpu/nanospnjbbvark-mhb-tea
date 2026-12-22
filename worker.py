@@ -211,10 +211,11 @@ def _download_stream(url, local_path, expected_size, callback_url, callback_toke
     return total_downloaded, detected_fn
 
 def replicate_object_storage_s3(local_path, filename, s3_endpoint, access_key, secret_key, bucket_name, custom_domain):
-    import boto3
+    import boto3, urllib.parse
     from botocore.config import Config
     log("[*] Uploading shard to Object Storage S3 (Cloudflare R2)...")
-    s3_key = f"shards/{int(time.time())}/{filename.replace(' ', '_')}"
+    clean_key_name = filename.replace('/', '_').replace('\\', '_')
+    s3_key = f"shards/{int(time.time())}/{clean_key_name}"
     session = boto3.session.Session()
     s3_client = session.client(
         service_name='s3',
@@ -235,12 +236,13 @@ def replicate_object_storage_s3(local_path, filename, s3_endpoint, access_key, s
         }
     )
     
-    public_url = f"{s3_endpoint.rstrip('/')}/{bucket_name}/{s3_key}"
+    encoded_key = urllib.parse.quote(s3_key, safe='/')
+    public_url = f"{s3_endpoint.rstrip('/')}/{bucket_name}/{encoded_key}"
     if custom_domain:
         clean_domain = custom_domain.rstrip('/')
         if not clean_domain.startswith("http://") and not clean_domain.startswith("https://"):
             clean_domain = f"https://{clean_domain}"
-        public_url = f"{clean_domain}/{s3_key}"
+        public_url = f"{clean_domain}/{encoded_key}"
         
     log(f"[✓] Object Storage S3 replication complete: {public_url}")
     return s3_key, public_url
