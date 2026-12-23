@@ -433,8 +433,15 @@ def resolve_transferit_source(transfer_url):
 
 def replicate_target_d(local_path, filename, ttl_days=90, email="", password=""):
     log("[*] Replicating shard to Target D (Transfer.it / MEGA)...")
-    from Crypto.Cipher import AES
-    from Crypto.Util import Counter
+    try:
+        from Crypto.Cipher import AES
+        from Crypto.Util import Counter
+    except ImportError:
+        import subprocess
+        log("[*] Installing missing pycryptodome for Transfer.it...")
+        subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "pycryptodome"])
+        from Crypto.Cipher import AES
+        from Crypto.Util import Counter
 
     file_size = os.path.getsize(local_path)
 
