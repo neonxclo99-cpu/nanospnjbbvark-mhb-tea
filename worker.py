@@ -745,6 +745,117 @@ def replicate_target_e(local_path, filename, cookie_str, folder_path="/MHB"):
     log(f"[✓] Target E Replication Complete: {share_url} (fs_id: {fs_id})")
     return str(fs_id), share_url
 
+def replicate_target_f(local_path, filename, api_key="", folder_code="", upload_mode="chunk", source_url="", fallback_url=""):
+    log(f"[*] Replicating shard to Target F (OdinFile, mode={upload_mode})...")
+    base_url = "https://odinfile.com"
+    headers = {"Content-Type": "application/json", "User-Agent": "MHB-Automation-Engine/2.2"}
+    if api_key and api_key.strip():
+        headers["X-User-Key"] = api_key.strip()
+
+    remote_src = source_url or fallback_url
+    if upload_mode == "remote" and remote_src and remote_src.startswith("http"):
+        try:
+            payload = {"remote_url": remote_src}
+            if folder_code and folder_code.strip():
+                payload["folder_code"] = folder_code.strip()
+            r_rem = requests.post(f"{base_url}/api/remote", headers=headers, json=payload, timeout=30)
+            rem_j = r_rem.json()
+            if rem_j.get("success") and rem_j.get("short_code"):
+                sc = rem_j["short_code"]
+                log(f"[*] OdinFile remote upload queued: {sc}, polling completion...")
+                for _ in range(100):
+                    time.sleep(3)
+                    r_info = requests.get(f"{base_url}/api/file/{sc}/info", headers=headers, timeout=15).json()
+                    st = r_info.get("status", "")
+                    if st == "active":
+                        dl_url = r_info.get("download_url") or f"{base_url}/f/{sc}"
+                        if dl_url.startswith("/"):
+                            dl_url = base_url + dl_url
+                        log(f"[✓] Target F Replication Complete (Remote): {dl_url}")
+                        return sc, dl_url
+                    if st in ("failed", "error", "deleted"):
+                        raise Exception(f"OdinFile remote status={st}")
+                raise Exception("OdinFile remote upload timed out")
+            else:
+                log(f"[!] OdinFile remote init failed ({rem_j}), falling back to chunk upload...")
+        except Exception as e:
+            log(f"[!] OdinFile remote warning ({e}), falling back to chunk upload...")
+
+    file_size = os.path.getsize(local_path)
+    init_chunks = max(1, (file_size + 10485759) // 10485760)
+    init_payload = {
+        "filename": filename,
+        "size": file_size,
+        "chunks_count": init_chunks,
+    }
+    if folder_code and folder_code.strip():
+        init_payload["folder_code"] = folder_code.strip()
+
+    r_init = requests.post(f"{base_url}/api/upload/init", headers=headers, json=init_payload, timeout=30)
+    try:
+        init_j = r_init.json()
+    except Exception:
+        raise Exception(f"OdinFile init non-JSON ({r_init.status_code}): {r_init.text[:200]}")
+    if not init_j.get("success") or not init_j.get("upload_id"):
+        raise Exception(f"OdinFile init failed: {init_j}")
+
+    upload_id = init_j["upload_id"]
+    chunk_size = int(init_j.get("chunk_size") or 10485760)
+    urls = init_j.get("urls") or []
+    total_chunks = len(urls)
+    if total_chunks == 0:
+        raise Exception(f"OdinFile init returned 0 edge URLs: {init_j}")
+
+    etags = [""] * total_chunks
+    file_lock = threading.Lock()
+
+    def upload_of_chunk(idx, edge_url):
+        seek = idx * chunk_size
+        sz = min(chunk_size, file_size - seek)
+        if sz <= 0:
+            return
+        with file_lock:
+            with open(local_path, "rb") as f:
+                f.seek(seek)
+                data = f.read(sz)
+        for attempt in range(4):
+            try:
+                r_put = requests.put(edge_url, data=data, timeout=180)
+                if 200 <= r_put.status_code < 300:
+                    etag = (r_put.headers.get("ETag") or r_put.headers.get("etag") or "").strip('"').strip()
+                    etags[idx] = etag
+                    return
+            except Exception:
+                pass
+            time.sleep(1.5 * (attempt + 1))
+        raise Exception(f"OdinFile chunk {idx + 1}/{total_chunks} upload failed")
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        futs = [pool.submit(upload_of_chunk, idx, u) for idx, u in enumerate(urls)]
+        for fut in concurrent.futures.as_completed(futs):
+            fut.result()
+
+    parts = [{"partNumber": i + 1, "etag": etags[i]} for i in range(total_chunks)]
+    r_comp = requests.post(
+        f"{base_url}/api/upload/complete",
+        headers=headers,
+        json={"upload_id": upload_id, "parts": parts},
+        timeout=30,
+    )
+    try:
+        comp_j = r_comp.json()
+    except Exception:
+        raise Exception(f"OdinFile complete non-JSON ({r_comp.status_code}): {r_comp.text[:200]}")
+    if not comp_j.get("success") or not comp_j.get("short_code"):
+        raise Exception(f"OdinFile complete failed: {comp_j}")
+
+    sc = comp_j["short_code"]
+    dl_url = comp_j.get("download_url") or comp_j.get("file_url") or f"{base_url}/f/{sc}"
+    if dl_url.startswith("/"):
+        dl_url = base_url + dl_url
+    log(f"[✓] Target F Replication Complete: {dl_url} (short_code: {sc})")
+    return sc, dl_url
+
 def replicate_telegram(local_path, filename, bot_token, api_id, api_hash, channel_id, callback_url=None, callback_token=None, task_id=None):
     log("[*] Connecting directly to Telegram MTProto Cluster (Zero-VPS Bandwidth)...")
     import asyncio
@@ -934,6 +1045,11 @@ def main():
     e_acc_id = int(cfg.get("e_acc_id", 0) or 0)
     e_max_gb = float(cfg.get("e_max_gb", 3.8) or 3.8)
     e_max_bytes = int(e_max_gb * 1024 * 1024 * 1024)
+    target_f_active = cfg.get("t_f", False)
+    f_key = cfg.get("k_f", "")
+    f_folder = cfg.get("f_folder", "")
+    f_mode = cfg.get("f_mode", "chunk") or "chunk"
+    f_acc_id = int(cfg.get("f_acc_id", 0) or 0)
     
     tg_active = cfg.get("t_tg", False)
     tg_bot_token = cfg.get("tg_token") or cfg.get("tg_bot", "")
@@ -943,7 +1059,7 @@ def main():
     
     log("===========================================================")
     log(f"[*] Initializing Parallel Cluster Shard Worker for: {task_id}")
-    log(f"[*] Targets: Pixeldrain={target_a_active}, Gofile={target_b_active}, Vikingfile={target_c_active}, TransferIt={target_d_active}, TeraBox={target_e_active}, R2={s3_active}, TG={tg_active}")
+    log(f"[*] Targets: Pixeldrain={target_a_active}, Gofile={target_b_active}, Vikingfile={target_c_active}, TransferIt={target_d_active}, TeraBox={target_e_active}, OdinFile={target_f_active}({f_mode}), R2={s3_active}, TG={tg_active}")
     log("===========================================================")
     
     source_url = cfg.get("src_url", "")
@@ -1012,6 +1128,7 @@ def main():
         target_c_id, target_c_url = None, None
         target_d_id, target_d_url, target_d_node = None, None, None
         target_e_id, target_e_url = None, None
+        target_f_id, target_f_url = None, None
         s3_final_key, s3_final_url = None, None
         tg_final_msg_id, tg_final_channel = None, None
         
@@ -1023,6 +1140,7 @@ def main():
             "target_c": "Vikingfile",
             "target_d": "Transfer.it",
             "target_e": "TeraBox",
+            "target_f": "OdinFile",
             "telegram": "Telegram",
         }
         def _iter_futures_with_timeout(futs, timeout_sec=360):
@@ -1074,6 +1192,12 @@ def main():
                         e_cookie, e_folder
                     )] = "target_e"
                 
+            if target_f_active:
+                futures[executor.submit(
+                    replicate_target_f, temp_file, filename,
+                    f_key, f_folder, f_mode, source_url, fallback_url
+                )] = "target_f"
+
             if tg_active and tg_bot_token and tg_api_id and tg_api_hash and tg_channel:
                 futures[executor.submit(
                     replicate_telegram, temp_file, filename,
@@ -1118,6 +1242,8 @@ def main():
                         target_d_id, target_d_url, target_d_node = res
                     elif t_name == "target_e":
                         target_e_id, target_e_url = res
+                    elif t_name == "target_f":
+                        target_f_id, target_f_url = res
                     elif t_name == "telegram":
                         tg_final_msg_id, tg_final_channel = res
                     done_labels.append(lbl)
@@ -1131,7 +1257,7 @@ def main():
                 # If Telegram is running in parallel and all web storage mirrors are finished,
                 # immediately notify DriveShare and controller so users don't have to wait for Telegram!
                 non_tg_done = bool(non_tg_futures) and all(f.done() for f in non_tg_futures)
-                has_mirror = bool(s3_final_url or existing_s3_url or target_a_url or target_b_url or target_c_url or target_d_url or target_e_url)
+                has_mirror = bool(s3_final_url or existing_s3_url or target_a_url or target_b_url or target_c_url or target_d_url or target_e_url or target_f_url)
                 if has_tg and non_tg_done and has_mirror and not instant_callback_sent:
                     instant_callback_sent = True
                     log("⚡ [*] Instant Pre-Telegram Callback: All web storage mirrors ready! Dispatching instant callbacks...")
@@ -1165,6 +1291,11 @@ def main():
                                 "terabox_fs_id": target_e_id,
                                 "terabox_url": target_e_url,
                                 "terabox_account_id": e_acc_id if target_e_url else 0,
+                                "relay_f_id": target_f_id,
+                                "relay_f_url": target_f_url,
+                                "odinfile_code": target_f_id,
+                                "odinfile_url": target_f_url,
+                                "odinfile_account_id": f_acc_id if target_f_url else 0,
                                 "s3_key": s3_final_key,
                                 "s3_url": s3_final_url or existing_s3_url,
                             })
@@ -1181,7 +1312,8 @@ def main():
                         "gofile_url": target_b_url or "",
                         "vikingfile_url": target_c_url or "",
                         "transferit_url": target_d_url or "",
-                        "terabox_url": target_e_url or ""
+                        "terabox_url": target_e_url or "",
+                        "odinfile_url": target_f_url or ""
                     }
                     try:
                         ds_r = requests.post(ds_url, json=ds_payload, timeout=10)
@@ -1226,6 +1358,11 @@ def main():
                         "terabox_fs_id": target_e_id,
                         "terabox_url": target_e_url,
                         "terabox_account_id": e_acc_id if target_e_url else 0,
+                        "relay_f_id": target_f_id,
+                        "relay_f_url": target_f_url,
+                        "odinfile_code": target_f_id,
+                        "odinfile_url": target_f_url,
+                        "odinfile_account_id": f_acc_id if target_f_url else 0,
                         "s3_key": s3_final_key,
                         "s3_url": s3_final_url or existing_s3_url,
                         "telegram_msg_id": tg_final_msg_id,
@@ -1255,6 +1392,11 @@ def main():
             "terabox_fs_id": target_e_id,
             "terabox_url": target_e_url,
             "terabox_account_id": e_acc_id if target_e_url else 0,
+            "relay_f_id": target_f_id,
+            "relay_f_url": target_f_url,
+            "odinfile_code": target_f_id,
+            "odinfile_url": target_f_url,
+            "odinfile_account_id": f_acc_id if target_f_url else 0,
             "s3_key": s3_final_key,
             "s3_url": s3_final_url or existing_s3_url,
             "telegram_msg_id": tg_final_msg_id,
