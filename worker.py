@@ -1025,7 +1025,16 @@ def main():
             "target_e": "TeraBox",
             "telegram": "Telegram",
         }
-        with concurrent.futures.ThreadPoolExecutor(max_workers=7) as executor:
+        def _iter_futures_with_timeout(futs, timeout_sec=360):
+            try:
+                for _f in concurrent.futures.as_completed(futs, timeout=timeout_sec):
+                    yield _f
+            except concurrent.futures.TimeoutError:
+                pending = [target_labels.get(t, t) for f, t in futs.items() if not f.done()]
+                log(f"[!] Warning: Timed out after {timeout_sec}s waiting for slow target(s): {', '.join(pending)} - finalizing completed mirrors")
+
+        executor = concurrent.futures.ThreadPoolExecutor(max_workers=7)
+        if True:
             if s3_active and s3_key and s3_sec:
                 futures[executor.submit(
                     replicate_object_storage_s3, temp_file, filename,
@@ -1092,7 +1101,7 @@ def main():
 
             completed_targets = 0
             done_labels = []
-            for fut in concurrent.futures.as_completed(futures):
+            for fut in _iter_futures_with_timeout(futures, 360):
                 t_name = futures[fut]
                 lbl = target_labels.get(t_name, t_name)
                 try:
@@ -1222,6 +1231,7 @@ def main():
                         "telegram_msg_id": tg_final_msg_id,
                         "telegram_channel_id": tg_final_channel,
                     })
+        executor.shutdown(wait=False, cancel_futures=True)
                     
         receipt = {
             "task_id": task_id,
