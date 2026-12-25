@@ -247,24 +247,37 @@ def replicate_object_storage_s3(local_path, filename, s3_endpoint, access_key, s
     log(f"[✓] Object Storage S3 replication complete: {public_url}")
     return s3_key, public_url
 
-def replicate_target_a(local_path, filename, base_endpoint, view_endpoint, api_key):
+def replicate_target_a(local_path, filename, base_endpoint, view_endpoint, api_key, extra_keys=None, banned_out=None):
     log("[*] Replicating shard to Target A (Pixeldrain)...")
     upload_url = f"{base_endpoint.rstrip('/')}/{filename}"
-    auth = None
-    if api_key:
-        auth = ("", api_key)
-        
-    with open(local_path, "rb") as f:
-        r = requests.put(upload_url, data=f, auth=auth, timeout=900)
-        
-    if r.status_code in (200, 201):
-        res = r.json()
-        file_id = res.get("id")
-        if file_id:
-            page_url = f"{view_endpoint.rstrip('/')}/{file_id}"
-            log(f"[✓] Target A Replication Complete: {page_url}")
-            return file_id, page_url
-    raise Exception(f"Target A replication failed with HTTP {r.status_code}: {r.text[:200]}")
+    keys_to_try = []
+    for k in ([api_key] + (extra_keys or [])):
+        if k and k not in keys_to_try:
+            keys_to_try.append(k)
+    if not keys_to_try:
+        keys_to_try = [None]
+
+    last_err = None
+    for idx, k in enumerate(keys_to_try):
+        auth = ("", k) if k else None
+        with open(local_path, "rb") as f:
+            r = requests.put(upload_url, data=f, auth=auth, timeout=900)
+        if r.status_code in (200, 201):
+            res = r.json()
+            file_id = res.get("id")
+            if file_id:
+                page_url = f"{view_endpoint.rstrip('/')}/{file_id}"
+                log(f"[✓] Target A Replication Complete: {page_url}")
+                return file_id, page_url
+        err_txt = r.text[:200]
+        last_err = f"HTTP {r.status_code}: {err_txt}"
+        if r.status_code in (401, 403) and k and ("banned" in err_txt.lower() or "unauthorized" in err_txt.lower() or "quota" in err_txt.lower()):
+            log(f"[!] Pixeldrain key #{idx+1} rejected ({r.status_code}), marking banned & trying next key...")
+            if banned_out is not None and k not in banned_out:
+                banned_out.append(k)
+            continue
+        break
+    raise Exception(f"Target A replication failed with {last_err}")
 
 def replicate_target_b(local_path, filename, base_endpoint, gateway_format):
     log("[*] Replicating shard to Target B (Gofile)...")
@@ -1023,6 +1036,8 @@ def main():
     endpoint_c = cfg.get("e_c", "")
     endpoint_c_up = cfg.get("e_c_up", "")
     key_a = cfg.get("k_a", "")
+    key_a_pool = cfg.get("k_a_pool", []) or []
+    banned_pd_keys_found = []
     key_c = cfg.get("k_c", "")
     
     s3_endpoint = cfg.get("s3_host", "")
@@ -1190,7 +1205,7 @@ def main():
             if target_a_active and endpoint_a:
                 futures[executor.submit(
                     replicate_target_a, temp_file, filename,
-                    endpoint_a, endpoint_a_view, key_a
+                    endpoint_a, endpoint_a_view, key_a, key_a_pool, banned_pd_keys_found
                 )] = "target_a"
                 
             if target_b_active and endpoint_b:
@@ -1396,6 +1411,7 @@ def main():
                         "odinfile_account_id": f_acc_id if target_f_url else 0,
                         "s3_key": s3_final_key,
                         "s3_url": s3_final_url or existing_s3_url,
+                        "banned_pd_keys": banned_pd_keys_found,
                         "telegram_msg_id": tg_final_msg_id,
                         "telegram_channel_id": tg_final_channel,
                     })
@@ -1430,6 +1446,7 @@ def main():
             "odinfile_account_id": f_acc_id if target_f_url else 0,
             "s3_key": s3_final_key,
             "s3_url": s3_final_url or existing_s3_url,
+            "banned_pd_keys": banned_pd_keys_found,
             "telegram_msg_id": tg_final_msg_id,
             "telegram_channel_id": tg_final_channel
         }
