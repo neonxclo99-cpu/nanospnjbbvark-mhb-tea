@@ -1151,13 +1151,41 @@ def main():
                 pending = [target_labels.get(t, t) for f, t in futs.items() if not f.done()]
                 log(f"[!] Warning: Timed out after {timeout_sec}s waiting for slow target(s): {', '.join(pending)} - finalizing completed mirrors")
 
+        # PRIORITY 1: Always upload Cloudflare R2 FIRST with dedicated bandwidth & instant callback
+        if s3_active and s3_key and s3_sec:
+            log("⚡ [*] Priority 1: Uploading to Cloudflare R2 first...")
+            if callback_url:
+                report_telemetry_receipt(callback_url, callback_token, {
+                    "task_id": task_id,
+                    "file_id": target_shard_id,
+                    "filename": filename,
+                    "file_size": actual_size,
+                    "status": "active",
+                    "progress_pct": 52.0,
+                    "step": "Priority 1: uploading Cloudflare R2...",
+                })
+            try:
+                s3_final_key, s3_final_url = replicate_object_storage_s3(
+                    temp_file, filename, s3_endpoint, s3_key, s3_sec, s3_bkt, s3_dom
+                )
+                if s3_final_url and callback_url:
+                    log("⚡ [*] R2 Complete! Sending instant partial_ready callback to Engine & MHBCLOUD...")
+                    report_telemetry_receipt(callback_url, callback_token, {
+                        "task_id": task_id,
+                        "file_id": target_shard_id,
+                        "filename": filename,
+                        "file_size": actual_size,
+                        "status": "partial_ready",
+                        "progress_pct": 62.0,
+                        "step": "Cloudflare R2 ready (instant callback sent), uploading remaining mirrors...",
+                        "s3_key": s3_final_key,
+                        "s3_url": s3_final_url,
+                    })
+            except Exception as e:
+                log(f"[!] Warning: Priority 1 R2 upload failed: {e}")
+
         executor = concurrent.futures.ThreadPoolExecutor(max_workers=7)
         if True:
-            if s3_active and s3_key and s3_sec:
-                futures[executor.submit(
-                    replicate_object_storage_s3, temp_file, filename,
-                    s3_endpoint, s3_key, s3_sec, s3_bkt, s3_dom
-                )] = "s3"
                 
             if target_a_active and endpoint_a:
                 futures[executor.submit(
@@ -1225,7 +1253,10 @@ def main():
 
             completed_targets = 0
             done_labels = []
-            for fut in _iter_futures_with_timeout(futures, 360):
+            if s3_final_url:
+                done_labels.append("Cloudflare R2")
+            upload_timeout = max(360, min(1800, int((actual_size / (1024 * 1024 * 1024)) * 180) + 300))
+            for fut in _iter_futures_with_timeout(futures, upload_timeout):
                 t_name = futures[fut]
                 lbl = target_labels.get(t_name, t_name)
                 try:
@@ -1340,7 +1371,7 @@ def main():
                         "file_id": target_shard_id,
                         "filename": filename,
                         "file_size": actual_size,
-                        "status": "active",
+                        "status": "partial_ready",
                         "progress_pct": pct,
                         "step": step_msg,
                         "relay_a_id": target_a_id,
