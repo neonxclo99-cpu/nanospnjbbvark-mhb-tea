@@ -109,9 +109,30 @@ def _download_stream(url, local_path, expected_size, callback_url, callback_toke
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
         "Accept": "*/*"
     }
-    r = requests.get(url, headers=headers, stream=True, timeout=45)
-    if r.status_code not in (200, 206):
-        raise Exception(f"Edge socket stream failed with HTTP {r.status_code}")
+    r = None
+    last_err = None
+    for attempt in range(3):
+        try:
+            r = requests.get(url, headers=headers, stream=True, timeout=45)
+            if r.status_code in (200, 206):
+                break
+            last_err = Exception(f"Edge socket stream failed with HTTP {r.status_code}")
+            if r.status_code in (429, 500, 502, 503, 504) and attempt < 2:
+                wait_s = 3 * (attempt + 1)
+                log(f"[!] Source returned HTTP {r.status_code}; retrying in {wait_s}s ({attempt+1}/3)...")
+                time.sleep(wait_s)
+                continue
+            raise last_err
+        except requests.RequestException as re_err:
+            last_err = re_err
+            if attempt < 2:
+                wait_s = 3 * (attempt + 1)
+                log(f"[!] Source connection error ({re_err}); retrying in {wait_s}s ({attempt+1}/3)...")
+                time.sleep(wait_s)
+                continue
+            raise
+    if r is None or r.status_code not in (200, 206):
+        raise last_err or Exception("Edge socket stream failed")
     
     # Content-Type verification
     c_type = (r.headers.get("Content-Type") or "").lower()
@@ -1541,6 +1562,22 @@ def main():
         
         report_telemetry_receipt(callback_url, callback_token, receipt)
         log("[✓] All shard replication tasks successfully completed.")
+
+    except Exception as e:
+        log(f"[!] Worker execution failed: {e}")
+        if callback_url and callback_token:
+            try:
+                report_telemetry_receipt(callback_url, callback_token, {
+                    "task_id": task_id,
+                    "file_id": target_shard_id,
+                    "filename": filename,
+                    "status": "failed",
+                    "step": f"worker error: {str(e)[:120]}",
+                    "error_message": str(e)[:500],
+                })
+            except Exception:
+                pass
+        raise
         
     finally:
         if os.path.exists(temp_file):
