@@ -1397,8 +1397,7 @@ def main():
                             pass
             if total_active_targets > 0 and callback_url:
                 threading.Thread(target=_upload_heartbeat, daemon=True).start()
-            try:
-                for fut in _iter_futures_with_timeout(futures, upload_timeout):
+            for fut in _iter_futures_with_timeout(futures, upload_timeout):
                 t_name = futures[fut]
                 lbl = target_labels.get(t_name, t_name)
                 try:
@@ -1553,8 +1552,7 @@ def main():
                         "telegram_msg_id": tg_final_msg_id,
                         "telegram_channel_id": tg_final_channel,
                     })
-            finally:
-                hb_stop.set()
+            hb_stop.set()
         executor.shutdown(wait=False, cancel_futures=True)
                     
         receipt = {
