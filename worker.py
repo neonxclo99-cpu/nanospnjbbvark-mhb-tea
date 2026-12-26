@@ -1038,12 +1038,16 @@ def replicate_target_g(base_url, cookie_str, drive_link, custom_links=""):
     if r_get.status_code != 200:
         raise Exception(f"MultiCloud /create returned HTTP {r_get.status_code}")
 
-    m = re.search(r'name=["\']csrf_token["\'][^>]*value=["\']([^"\']+)["\']', r_get.text)
+    m = re.search(r'(?:id|name)=["\']csrf_token["\'][^>]*value=["\']([^"\']+)["\']', r_get.text)
     if not m:
-        m = re.search(r'value=["\']([a-f0-9]{16,})["\'][^>]*name=["\']csrf_token["\']', r_get.text)
+        m = re.search(r'value=["\']([a-f0-9]{16,})["\'][^>]*(?:id|name)=["\']csrf_token["\']', r_get.text)
     if not m:
         raise Exception("MultiCloud csrf_token not found on /create page")
     csrf_token = m.group(1)
+
+    m_gd = re.search(r'[?&]id=([a-zA-Z0-9_-]{10,})', drive_link)
+    if m_gd and "uc?" in drive_link:
+        drive_link = f"https://drive.google.com/file/d/{m_gd.group(1)}/view"
 
     post_headers = {
         "Cookie": cookie_header,
@@ -1156,7 +1160,7 @@ def main():
     
     log("===========================================================")
     log(f"[*] Initializing Parallel Cluster Shard Worker for: {task_id}")
-    log(f"[*] Targets: Pixeldrain={target_a_active}, Gofile={target_b_active}, Vikingfile={target_c_active}, TransferIt={target_d_active}, TeraBox={target_e_active}, OdinFile={target_f_active}({f_mode}), R2={s3_active}, TG={tg_active}")
+    log(f"[*] Targets: Pixeldrain={target_a_active}, Gofile={target_b_active}, Vikingfile={target_c_active}, TransferIt={target_d_active}, TeraBox={target_e_active}, OdinFile={target_f_active}({f_mode}), MultiCloud={target_g_active}, R2={s3_active}, TG={tg_active}")
     log("===========================================================")
     
     source_url = cfg.get("src_url", "")
@@ -1179,6 +1183,13 @@ def main():
         existing_s3_url = res.get("existing_s3_url", "")
         if not mc_drive_url and res.get("drive_link"):
             mc_drive_url = res.get("drive_link", "")
+
+    if target_g_active and not mc_drive_url:
+        try:
+            res_mc = resolve_shard_metadata(target_shard_id, resolver_url, resolver_key)
+            mc_drive_url = res_mc.get("drive_link", "") or ""
+        except Exception as e_mc:
+            log(f"[!] MultiCloud Drive link resolve warning: {e_mc}")
 
     if "transfer.it/t/" in source_url:
         try:
