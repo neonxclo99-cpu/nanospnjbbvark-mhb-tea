@@ -88,7 +88,8 @@ def resolve_shard_metadata(shard_id, resolver_url, resolver_key):
         "filename": filename,
         "file_size": file_size,
         "source_url": source_url,
-        "existing_s3_url": existing_s3_url
+        "existing_s3_url": existing_s3_url,
+        "drive_link": links.get("original_drive_link", "")
     }
 
 def stream_source_buffer(source_url, fallback_url, local_path, expected_size, callback_url, callback_token, task_id):
@@ -995,6 +996,61 @@ def replicate_telegram(local_path, filename, bot_token, api_id, api_hash, channe
         log(f"[!] Telegram Broadcast Error: {e}")
         return None, None
 
+def replicate_target_g(base_url, cookie_str, drive_link, custom_links=""):
+    base = (base_url or "https://new3.multicloudlinks.com").strip().rstrip("/")
+    if not cookie_str or not drive_link:
+        raise Exception("MultiCloud missing session cookie or Google Drive link")
+    cookie_header = cookie_str.strip()
+    if "=" not in cookie_header:
+        cookie_header = f"PHPSESSID={cookie_header}"
+
+    log(f"[*] Target G (MultiCloud) creating link on {base}...")
+    headers = {
+        "Cookie": cookie_header,
+        "User-Agent": "Mozilla/5.0 (Linux; Android 16; Pixel 10) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Mobile Safari/537.36",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Referer": f"{base}/create",
+    }
+    r_get = requests.get(f"{base}/create", headers=headers, timeout=25, allow_redirects=False)
+    if r_get.status_code in (301, 302) and "login" in r_get.headers.get("Location", "").lower():
+        raise Exception("MultiCloud session expired (redirected to login) — update PHPSESSID in Account Pool")
+    if r_get.status_code != 200:
+        raise Exception(f"MultiCloud /create returned HTTP {r_get.status_code}")
+
+    m = re.search(r'name=["\']csrf_token["\'][^>]*value=["\']([^"\']+)["\']', r_get.text)
+    if not m:
+        m = re.search(r'value=["\']([a-f0-9]{16,})["\'][^>]*name=["\']csrf_token["\']', r_get.text)
+    if not m:
+        raise Exception("MultiCloud csrf_token not found on /create page")
+    csrf_token = m.group(1)
+
+    post_headers = {
+        "Cookie": cookie_header,
+        "User-Agent": headers["User-Agent"],
+        "Origin": base,
+        "Referer": f"{base}/create",
+        "Accept": "*/*",
+        "X-Requested-With": "XMLHttpRequest",
+    }
+    payload = {
+        "csrf_token": csrf_token,
+        "drive_link": drive_link,
+        "custom_links": custom_links or "",
+    }
+    r_post = requests.post(f"{base}/links/single_ajax.php", data=payload, headers=post_headers, timeout=30)
+    if r_post.status_code != 200:
+        raise Exception(f"MultiCloud single_ajax.php returned HTTP {r_post.status_code}: {r_post.text[:200]}")
+
+    data = r_post.json()
+    if not data.get("success") or not data.get("link"):
+        raise Exception(f"MultiCloud generation failed: {data.get('message') or r_post.text[:200]}")
+
+    raw_link = str(data["link"]).strip()
+    full_url = raw_link if raw_link.startswith("http") else f"{base}/{raw_link.lstrip('/')}"
+    link_id = full_url.rstrip("/").rsplit("/", 1)[-1]
+    log(f"[✓] Target G (MultiCloud) Complete -> {full_url}")
+    return link_id, full_url
+
 def report_telemetry_receipt(callback_url, callback_token, payload):
     log("[*] Pushing shard replication receipt to controller...")
     headers = {
@@ -1065,6 +1121,11 @@ def main():
     f_folder = cfg.get("f_folder", "")
     f_mode = cfg.get("f_mode", "chunk") or "chunk"
     f_acc_id = int(cfg.get("f_acc_id", 0) or 0)
+    target_g_active = cfg.get("t_g", False)
+    g_base_url = (cfg.get("mc_url", "") or "https://new3.multicloudlinks.com").rstrip("/")
+    g_cookie = cfg.get("k_g", "")
+    g_acc_id = int(cfg.get("g_acc_id", 0) or 0)
+    mc_drive_url = cfg.get("mc_drive_url", "") or ""
     
     tg_active = cfg.get("t_tg", False)
     tg_bot_token = cfg.get("tg_token") or cfg.get("tg_bot", "")
@@ -1095,6 +1156,8 @@ def main():
             expected_size = res["file_size"]
         source_url = res["source_url"]
         existing_s3_url = res.get("existing_s3_url", "")
+        if not mc_drive_url and res.get("drive_link"):
+            mc_drive_url = res.get("drive_link", "")
 
     if "transfer.it/t/" in source_url:
         try:
@@ -1144,6 +1207,7 @@ def main():
         target_d_id, target_d_url, target_d_node = None, None, None
         target_e_id, target_e_url = None, None
         target_f_id, target_f_url = None, None
+        target_g_id, target_g_url = None, None
         s3_final_key, s3_final_url = None, None
         tg_final_msg_id, tg_final_channel = None, None
         
@@ -1156,6 +1220,7 @@ def main():
             "target_d": "Transfer.it",
             "target_e": "TeraBox",
             "target_f": "OdinFile",
+            "target_g": "MultiCloud",
             "telegram": "Telegram",
         }
         def _iter_futures_with_timeout(futs, timeout_sec=360):
@@ -1241,6 +1306,14 @@ def main():
                     f_key, f_folder, f_mode, source_url, fallback_url
                 )] = "target_f"
 
+            if target_g_active and g_cookie:
+                if mc_drive_url:
+                    futures[executor.submit(
+                        replicate_target_g, g_base_url, g_cookie, mc_drive_url
+                    )] = "target_g"
+                else:
+                    log("[!] Skipping MultiCloud: no Google Drive link available for this file")
+
             if tg_active and tg_bot_token and tg_api_id and tg_api_hash and tg_channel:
                 futures[executor.submit(
                     replicate_telegram, temp_file, filename,
@@ -1290,6 +1363,8 @@ def main():
                         target_e_id, target_e_url = res
                     elif t_name == "target_f":
                         target_f_id, target_f_url = res
+                    elif t_name == "target_g":
+                        target_g_id, target_g_url = res
                     elif t_name == "telegram":
                         tg_final_msg_id, tg_final_channel = res
                     done_labels.append(lbl)
@@ -1303,7 +1378,7 @@ def main():
                 # If Telegram is running in parallel and all web storage mirrors are finished,
                 # immediately notify DriveShare and controller so users don't have to wait for Telegram!
                 non_tg_done = bool(non_tg_futures) and all(f.done() for f in non_tg_futures)
-                has_mirror = bool(s3_final_url or existing_s3_url or target_a_url or target_b_url or target_c_url or target_d_url or target_e_url or target_f_url)
+                has_mirror = bool(s3_final_url or existing_s3_url or target_a_url or target_b_url or target_c_url or target_d_url or target_e_url or target_f_url or target_g_url)
                 if has_tg and non_tg_done and has_mirror and not instant_callback_sent:
                     instant_callback_sent = True
                     log("⚡ [*] Instant Pre-Telegram Callback: All web storage mirrors ready! Dispatching instant callbacks...")
@@ -1342,6 +1417,10 @@ def main():
                                 "odinfile_code": target_f_id,
                                 "odinfile_url": target_f_url,
                                 "odinfile_account_id": f_acc_id if target_f_url else 0,
+                                "relay_g_id": target_g_id,
+                                "relay_g_url": target_g_url,
+                                "multicloud_url": target_g_url,
+                                "multicloud_account_id": g_acc_id if target_g_url else 0,
                                 "s3_key": s3_final_key,
                                 "s3_url": s3_final_url or existing_s3_url,
                             })
@@ -1359,7 +1438,8 @@ def main():
                         "vikingfile_url": target_c_url or "",
                         "transferit_url": target_d_url or "",
                         "terabox_url": target_e_url or "",
-                        "odinfile_url": target_f_url or ""
+                        "odinfile_url": target_f_url or "",
+                        "multicloud_url": target_g_url or ""
                     }
                     try:
                         ds_r = requests.post(ds_url, json=ds_payload, timeout=10)
@@ -1409,6 +1489,10 @@ def main():
                         "odinfile_code": target_f_id,
                         "odinfile_url": target_f_url,
                         "odinfile_account_id": f_acc_id if target_f_url else 0,
+                        "relay_g_id": target_g_id,
+                        "relay_g_url": target_g_url,
+                        "multicloud_url": target_g_url,
+                        "multicloud_account_id": g_acc_id if target_g_url else 0,
                         "s3_key": s3_final_key,
                         "s3_url": s3_final_url or existing_s3_url,
                         "banned_pd_keys": banned_pd_keys_found,
@@ -1444,6 +1528,10 @@ def main():
             "odinfile_code": target_f_id,
             "odinfile_url": target_f_url,
             "odinfile_account_id": f_acc_id if target_f_url else 0,
+            "relay_g_id": target_g_id,
+            "relay_g_url": target_g_url,
+            "multicloud_url": target_g_url,
+            "multicloud_account_id": g_acc_id if target_g_url else 0,
             "s3_key": s3_final_key,
             "s3_url": s3_final_url or existing_s3_url,
             "banned_pd_keys": banned_pd_keys_found,
