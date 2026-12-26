@@ -1376,8 +1376,29 @@ def main():
             done_labels = []
             if s3_final_url:
                 done_labels.append("Cloudflare R2")
-            upload_timeout = max(360, min(1800, int((actual_size / (1024 * 1024 * 1024)) * 180) + 300))
-            for fut in _iter_futures_with_timeout(futures, upload_timeout):
+            upload_timeout = max(360, min(2700, int((actual_size / (1024 * 1024 * 1024)) * 180) + 300))
+            hb_stop = threading.Event()
+            def _upload_heartbeat():
+                while not hb_stop.wait(120):
+                    if callback_url and callback_token:
+                        pending_lbls = [target_labels.get(t, t) for f, t in futures.items() if not f.done()]
+                        if not pending_lbls:
+                            break
+                        try:
+                            report_telemetry_receipt(callback_url, callback_token, {
+                                "task_id": task_id,
+                                "file_id": target_shard_id,
+                                "filename": filename,
+                                "file_size": actual_size,
+                                "status": "active",
+                                "step": f"uploading ({', '.join(pending_lbls)})...",
+                            })
+                        except Exception:
+                            pass
+            if total_active_targets > 0 and callback_url:
+                threading.Thread(target=_upload_heartbeat, daemon=True).start()
+            try:
+                for fut in _iter_futures_with_timeout(futures, upload_timeout):
                 t_name = futures[fut]
                 lbl = target_labels.get(t_name, t_name)
                 try:
@@ -1532,6 +1553,8 @@ def main():
                         "telegram_msg_id": tg_final_msg_id,
                         "telegram_channel_id": tg_final_channel,
                     })
+            finally:
+                hb_stop.set()
         executor.shutdown(wait=False, cancel_futures=True)
                     
         receipt = {
