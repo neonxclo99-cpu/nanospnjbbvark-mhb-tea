@@ -638,22 +638,35 @@ def replicate_target_e(local_path, filename, cookie_str, folder_path="/MHB"):
     sess = requests.Session()
     sess.headers.update({
         "User-Agent": "okhttp/7.4",
-        "Referer": base_url + "/",
-        "Origin": base_url,
     })
     for part in cookie_str.split(";"):
         part = part.strip()
         if "=" in part:
             k, v = part.split("=", 1)
-            sess.cookies.set(k.strip(), v.strip(), domain="terabox.com")
+            sess.cookies.set(k.strip(), v.strip())
 
-    # 1. Fetch bdstoken & jsToken
-    r_main = sess.get(f"{base_url}/main", timeout=25)
-    body_txt = r_main.text
-    m_bds = re.search(r'"bdstoken":"([^"]+)"', body_txt)
-    if not m_bds:
+    # 1. Auto-detect working TeraBox domain (www.terabox.com / dm.terabox.com / www.1024terabox.com) & fetch bdstoken/jsToken
+    body_txt = ""
+    bdstoken = ""
+    for cand_url in ["https://www.terabox.com", "https://dm.terabox.com", "https://www.1024terabox.com"]:
+        try:
+            r_main = sess.get(f"{cand_url}/main", headers={"Referer": cand_url + "/", "Origin": cand_url}, timeout=25)
+            m_bds = re.search(r'"bdstoken":"([^"]+)"', r_main.text)
+            if m_bds:
+                base_url = cand_url
+                body_txt = r_main.text
+                bdstoken = m_bds.group(1)
+                break
+        except Exception:
+            continue
+
+    if not bdstoken:
         raise Exception("TeraBox bdstoken not found (cookie may be expired or invalid)")
-    bdstoken = m_bds.group(1)
+
+    sess.headers.update({
+        "Referer": base_url + "/",
+        "Origin": base_url,
+    })
 
     m_js = re.search(r'window\.jsToken%20%3D%20a%7D%3Bfn%28%22([^%]+)', body_txt)
     if not m_js:
