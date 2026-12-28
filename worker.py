@@ -1127,6 +1127,90 @@ def resolve_multicloud_fallback_stream(base_url, cookie_str, drive_link):
             return direct_u
     raise Exception("No direct download stream URL found on MultiCloud view page")
 
+def download_via_gdrive_copy_fallback(gd_pool, drive_url, local_path, expected_size, callback_url, callback_token, task_id):
+    if not gd_pool or not drive_url:
+        raise Exception("Google Drive pool or drive URL missing")
+    m_gd = re.search(r'(?:/file/d/|[?&]id=)([a-zA-Z0-9_-]{10,})', drive_url)
+    if not m_gd:
+        raise Exception(f"Cannot extract Google Drive file ID from: {drive_url}")
+    src_gd_id = m_gd.group(1)
+    last_err = None
+    for acc in gd_pool:
+        cid = acc.get("client_id", "")
+        csec = acc.get("client_secret", "")
+        rtok = acc.get("refresh_token", "")
+        if not cid or not csec or not rtok:
+            continue
+        copy_id = None
+        access_token = None
+        try:
+            r_tok = requests.post("https://oauth2.googleapis.com/token", data={
+                "client_id": cid, "client_secret": csec, "refresh_token": rtok, "grant_type": "refresh_token"
+            }, timeout=15)
+            access_token = r_tok.json().get("access_token")
+            if not access_token:
+                raise Exception(f"OAuth token refresh failed: {r_tok.text[:150]}")
+            log(f"[*] Google Drive Copy Fallback: copying {src_gd_id} to account #{acc.get('id')}...")
+            r_cp = requests.post(
+                f"https://www.googleapis.com/drive/v3/files/{src_gd_id}/copy?supportsAllDrives=true",
+                headers={"Authorization": f"Bearer {access_token}", "Content-Type": "application/json"},
+                json={"parents": ["root"]},
+                timeout=25
+            )
+            if r_cp.status_code != 200 or not r_cp.json().get("id"):
+                raise Exception(f"Drive copy HTTP {r_cp.status_code}: {r_cp.text[:180]}")
+            copy_id = r_cp.json()["id"]
+            log(f"[✓] Google Drive Copy created ({copy_id}) — streaming via Bearer alt=media...")
+
+            dl_url = f"https://www.googleapis.com/drive/v3/files/{copy_id}?alt=media&acknowledgeAbuse=true"
+            total_downloaded = 0
+            start_time = time.time()
+            last_hb = start_time
+            with requests.get(dl_url, headers={"Authorization": f"Bearer {access_token}"}, stream=True, timeout=45) as r:
+                if r.status_code not in (200, 206):
+                    raise Exception(f"Drive alt=media HTTP {r.status_code}: {r.text[:180]}")
+                with open(local_path, "wb") as f:
+                    for chunk in r.iter_content(chunk_size=1024 * 1024 * 2):
+                        if chunk:
+                            f.write(chunk)
+                            total_downloaded += len(chunk)
+                            now = time.time()
+                            if now - last_hb >= 3 and callback_url and callback_token:
+                                elapsed = now - start_time
+                                speed_mbps = (total_downloaded * 8 / (1024 * 1024)) / (elapsed if elapsed > 0 else 1)
+                                pct = (total_downloaded / expected_size * 100) if expected_size > 0 else 25.0
+                                try:
+                                    requests.post(callback_url, json={
+                                        "task_id": task_id, "status": "active",
+                                        "step": f"downloading GDrive Copy ({pct:.1f}%)",
+                                        "progress_pct": round(pct * 0.5, 1),
+                                        "speed_mbps": round(speed_mbps, 2),
+                                        "bytes_streamed": total_downloaded,
+                                        "file_size": expected_size or total_downloaded
+                                    }, headers={"Content-Type": "application/json", "X-API-Key": callback_token}, timeout=3)
+                                except Exception:
+                                    pass
+                                last_hb = now
+            if total_downloaded < 1024 * 1024:
+                raise Exception(f"Drive copy downloaded size too small ({total_downloaded} bytes)")
+            log(f"[✓] Google Drive Copy Stream Complete: {total_downloaded / (1024*1024):.2f} MB")
+            return total_downloaded, ""
+        except Exception as e:
+            last_err = e
+            log(f"[!] GDrive Copy account #{acc.get('id')} failed: {e}")
+        finally:
+            if copy_id and access_token:
+                try:
+                    requests.delete(
+                        f"https://www.googleapis.com/drive/v3/files/{copy_id}",
+                        headers={"Authorization": f"Bearer {access_token}"},
+                        timeout=10
+                    )
+                    log(f"[*] Auto-deleted temporary Google Drive copy: {copy_id}")
+                except Exception:
+                    pass
+    raise last_err or Exception("All Google Drive Copy pool accounts failed")
+
 def report_telemetry_receipt(callback_url, callback_token, payload):
     log("[*] Pushing shard replication receipt to controller...")
     headers = {
@@ -1202,6 +1286,7 @@ def main():
     g_cookie = cfg.get("k_g", "")
     g_acc_id = int(cfg.get("g_acc_id", 0) or 0)
     mc_drive_url = cfg.get("mc_drive_url", "") or ""
+    gd_pool = cfg.get("gd_pool", []) or []
     
     tg_active = cfg.get("t_tg", False)
     tg_bot_token = cfg.get("tg_token") or cfg.get("tg_bot", "")
@@ -1296,15 +1381,26 @@ def main():
                         callback_url, callback_token, task_id
                     )
                 except Exception as dl_err2:
+                    mc_err = dl_err2
                     if g_cookie and mc_drive_url:
-                        log(f"[!] Fresh DriveShare source also failed ({dl_err2}); trying MultiCloud temporary fallback...")
-                        mc_stream_url = resolve_multicloud_fallback_stream(g_base_url, g_cookie, mc_drive_url)
-                        actual_size, detected_fn = stream_source_buffer(
-                            mc_stream_url, "", temp_file, expected_size,
-                            callback_url, callback_token, task_id
-                        )
-                    else:
-                        raise
+                        try:
+                            log(f"[!] Fresh DriveShare source also failed ({dl_err2}); trying MultiCloud temporary fallback...")
+                            mc_stream_url = resolve_multicloud_fallback_stream(g_base_url, g_cookie, mc_drive_url)
+                            actual_size, detected_fn = stream_source_buffer(
+                                mc_stream_url, "", temp_file, expected_size,
+                                callback_url, callback_token, task_id
+                            )
+                        except Exception as e_mc2:
+                            mc_err = e_mc2
+                    if not os.path.exists(temp_file) or os.path.getsize(temp_file) < 1024 * 1024:
+                        if gd_pool and mc_drive_url:
+                            log(f"[!] Trying Google Drive Copy Fallback ({mc_err})...")
+                            actual_size, detected_fn = download_via_gdrive_copy_fallback(
+                                gd_pool, mc_drive_url, temp_file, expected_size,
+                                callback_url, callback_token, task_id
+                            )
+                        else:
+                            raise mc_err
             else:
                 raise
         if detected_fn and is_valid_media_filename(detected_fn):
