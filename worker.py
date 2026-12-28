@@ -1181,6 +1181,7 @@ def download_via_gdrive_copy_fallback(gd_pool, drive_url, local_path, expected_s
         raise Exception(f"Cannot extract Google Drive file ID from: {drive_url}")
     src_gd_id = m_gd.group(1)
     last_err = None
+    storage_busy = False
     for acc in gd_pool:
         cid = acc.get("client_id", "")
         csec = acc.get("client_secret", "")
@@ -1219,6 +1220,7 @@ def download_via_gdrive_copy_fallback(gd_pool, drive_url, local_path, expected_s
                     use = int(sq.get("usage", 0) or 0)
                     free_b = max(0, lim - use)
                     if lim > 0 and need_bytes > 0 and free_b < need_bytes + (50 * 1024 * 1024):
+                        storage_busy = True
                         log(f"[!] Skipping GDrive account #{acc.get('id')}: free {free_b/(1024**3):.2f}GB < needed {need_bytes/(1024**3):.2f}GB")
                         continue
             except Exception:
@@ -1328,6 +1330,8 @@ def download_via_gdrive_copy_fallback(gd_pool, drive_url, local_path, expected_s
             return total_downloaded, ""
         except Exception as e:
             last_err = e
+            if any(k in str(e) for k in ("403", "rate limit", "Quota", "storageQuota")):
+                storage_busy = True
             log(f"[!] GDrive Copy account #{acc.get('id')} failed: {e}")
         finally:
             if copy_id and access_token:
@@ -1340,6 +1344,8 @@ def download_via_gdrive_copy_fallback(gd_pool, drive_url, local_path, expected_s
                     log(f"[*] Auto-deleted temporary Google Drive copy: {copy_id}")
                 except Exception:
                     pass
+    if storage_busy:
+        raise Exception(f"gdrive_storage_busy: {last_err or 'Google Drive account full/busy, waiting in queue'}")
     raise last_err or Exception("All Google Drive Copy pool accounts failed")
 
 def report_telemetry_receipt(callback_url, callback_token, payload):
