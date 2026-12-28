@@ -1127,7 +1127,53 @@ def resolve_multicloud_fallback_stream(base_url, cookie_str, drive_link):
             return direct_u
     raise Exception("No direct download stream URL found on MultiCloud view page")
 
-def download_via_gdrive_copy_fallback(gd_pool, drive_url, local_path, expected_size, callback_url, callback_token, task_id):
+def build_cf_worker_url(worker, file_id, crypto_key, hmac_key, iv_hex):
+    import hmac as hmac_mod
+    import subprocess
+    from urllib.parse import quote
+    domain = (worker.get("worker_url") or "").strip().rstrip("/")
+    if not domain or not file_id:
+        return ""
+    if not domain.startswith(("http://", "https://")):
+        domain = "https://" + domain
+    if (worker.get("worker_method") or "encrypted_v2").lower() == "direct_id":
+        return f"{domain}/?id={quote(file_id, safe='')}"
+
+    ck_bytes = (crypto_key or "3225f86e99e205347b4310e437253bfd").encode("utf-8")
+    hk_bytes = (hmac_key or "4d1fbf294186b82d74fff2494c04012364200263d6a36123db0bd08d6be1423c").encode("utf-8")
+    iv_str = iv_hex or "f7fe6ac3209483f4de851ab6148ad751"
+
+    def aes_encrypt(plain):
+        try:
+            from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+            from cryptography.hazmat.primitives import padding as sym_padding
+            iv_b = bytes.fromhex(iv_str)
+            padder = sym_padding.PKCS7(128).padder()
+            padded = padder.update(plain.encode("utf-8")) + padder.finalize()
+            enc = Cipher(algorithms.AES(ck_bytes), modes.CBC(iv_b)).encryptor()
+            return base64.b64encode(enc.update(padded) + enc.finalize()).decode()
+        except Exception:
+            key_hex = ck_bytes.hex()
+            res = subprocess.run(
+                ["openssl", "enc", "-aes-256-cbc", "-K", key_hex, "-iv", iv_str, "-base64", "-A"],
+                input=plain.encode("utf-8"),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                check=True,
+            )
+            return res.stdout.decode().strip()
+
+    try:
+        enc_file = aes_encrypt(file_id)
+        expiry_ms = int(time.time() * 1000) + (7 * 24 * 60 * 60 * 1000)
+        enc_expiry = aes_encrypt(str(expiry_ms))
+        mac = hmac_mod.new(hk_bytes, f"{file_id}|{expiry_ms}".encode("utf-8"), hashlib.sha256).hexdigest()
+        return f"{domain}/download.aspx?file={quote(enc_file, safe='')}&expiry={quote(enc_expiry, safe='')}&mac={mac}"
+    except Exception as e:
+        log(f"[!] CF Worker V2 encrypt failed ({e}), falling back to ?id=")
+        return f"{domain}/?id={quote(file_id, safe='')}"
+
+def download_via_gdrive_copy_fallback(gd_pool, drive_url, local_path, expected_size, callback_url, callback_token, task_id, cf_workers=None, cf_crypto_key="", cf_hmac_key="", cf_worker_iv=""):
     if not gd_pool or not drive_url:
         raise Exception("Google Drive pool or drive URL missing")
     m_gd = re.search(r'(?:/file/d/|[?&]id=)([a-zA-Z0-9_-]{10,})', drive_url)
@@ -1150,6 +1196,34 @@ def download_via_gdrive_copy_fallback(gd_pool, drive_url, local_path, expected_s
             access_token = r_tok.json().get("access_token")
             if not access_token:
                 raise Exception(f"OAuth token refresh failed: {r_tok.text[:150]}")
+
+            # Check storage quota before copying (important for 15GB free accounts)
+            need_bytes = expected_size or 0
+            try:
+                r_meta = requests.get(
+                    f"https://www.googleapis.com/drive/v3/files/{src_gd_id}?fields=size&supportsAllDrives=true",
+                    headers={"Authorization": f"Bearer {access_token}"}, timeout=10
+                )
+                if r_meta.status_code == 200 and r_meta.json().get("size"):
+                    need_bytes = int(r_meta.json()["size"])
+            except Exception:
+                pass
+            try:
+                r_q = requests.get(
+                    "https://www.googleapis.com/drive/v3/about?fields=storageQuota(limit,usage)",
+                    headers={"Authorization": f"Bearer {access_token}"}, timeout=10
+                )
+                if r_q.status_code == 200:
+                    sq = r_q.json().get("storageQuota", {})
+                    lim = int(sq.get("limit", 0) or 0)
+                    use = int(sq.get("usage", 0) or 0)
+                    free_b = max(0, lim - use)
+                    if lim > 0 and need_bytes > 0 and free_b < need_bytes + (50 * 1024 * 1024):
+                        log(f"[!] Skipping GDrive account #{acc.get('id')}: free {free_b/(1024**3):.2f}GB < needed {need_bytes/(1024**3):.2f}GB")
+                        continue
+            except Exception:
+                pass
+
             log(f"[*] Google Drive Copy Fallback: copying {src_gd_id} to account #{acc.get('id')}...")
             r_cp = requests.post(
                 f"https://www.googleapis.com/drive/v3/files/{src_gd_id}/copy?supportsAllDrives=true",
@@ -1160,7 +1234,64 @@ def download_via_gdrive_copy_fallback(gd_pool, drive_url, local_path, expected_s
             if r_cp.status_code != 200 or not r_cp.json().get("id"):
                 raise Exception(f"Drive copy HTTP {r_cp.status_code}: {r_cp.text[:180]}")
             copy_id = r_cp.json()["id"]
-            log(f"[✓] Google Drive Copy created ({copy_id}) — streaming via Bearer alt=media...")
+
+            # Make copied file readable by CF Workers
+            try:
+                requests.post(
+                    f"https://www.googleapis.com/drive/v3/files/{copy_id}/permissions?supportsAllDrives=true",
+                    headers={"Authorization": f"Bearer {access_token}", "Content-Type": "application/json"},
+                    json={"role": "reader", "type": "anyone"},
+                    timeout=10
+                )
+            except Exception:
+                pass
+
+            # 1) Try CF Workers first (DriveShare V2 encrypted / direct)
+            if cf_workers:
+                for w in cf_workers:
+                    cf_url = build_cf_worker_url(w, copy_id, cf_crypto_key, cf_hmac_key, cf_worker_iv)
+                    if not cf_url:
+                        continue
+                    try:
+                        log(f"[*] Trying CF Worker [{w.get('name')}] for copied file {copy_id}...")
+                        total_downloaded = 0
+                        start_time = time.time()
+                        last_hb = start_time
+                        with requests.get(cf_url, headers={"User-Agent": "Mozilla/5.0"}, stream=True, timeout=45, allow_redirects=True) as r:
+                            ctype = (r.headers.get("Content-Type") or "").lower()
+                            if r.status_code not in (200, 206) or "text/html" in ctype or "application/json" in ctype:
+                                raise Exception(f"CF Worker HTTP {r.status_code} ({ctype})")
+                            with open(local_path, "wb") as f:
+                                for chunk in r.iter_content(chunk_size=1024 * 1024 * 2):
+                                    if chunk:
+                                        f.write(chunk)
+                                        total_downloaded += len(chunk)
+                                        now = time.time()
+                                        if now - last_hb >= 3 and callback_url and callback_token:
+                                            elapsed = now - start_time
+                                            speed_mbps = (total_downloaded * 8 / (1024 * 1024)) / (elapsed if elapsed > 0 else 1)
+                                            pct = (total_downloaded / expected_size * 100) if expected_size > 0 else 25.0
+                                            try:
+                                                requests.post(callback_url, json={
+                                                    "task_id": task_id, "status": "active",
+                                                    "step": f"downloading CF Worker ({pct:.1f}%)",
+                                                    "progress_pct": round(pct * 0.5, 1),
+                                                    "speed_mbps": round(speed_mbps, 2),
+                                                    "bytes_streamed": total_downloaded,
+                                                    "file_size": expected_size or total_downloaded
+                                                }, headers={"Content-Type": "application/json", "X-API-Key": callback_token}, timeout=3)
+                                            except Exception:
+                                                pass
+                                            last_hb = now
+                        if total_downloaded >= 1024 * 1024:
+                            log(f"[✓] CF Worker Stream Complete: {total_downloaded / (1024*1024):.2f} MB")
+                            return total_downloaded, ""
+                        raise Exception(f"CF Worker downloaded too small ({total_downloaded} bytes)")
+                    except Exception as cf_err:
+                        log(f"[!] CF Worker [{w.get('name')}] failed: {cf_err}")
+
+            # 2) Fallback: stream via Bearer alt=media
+            log(f"[✓] Google Drive Copy ({copy_id}) — streaming via Bearer alt=media...")
 
             dl_url = f"https://www.googleapis.com/drive/v3/files/{copy_id}?alt=media&acknowledgeAbuse=true"
             total_downloaded = 0
@@ -1397,7 +1528,11 @@ def main():
                             log(f"[!] Trying Google Drive Copy Fallback ({mc_err})...")
                             actual_size, detected_fn = download_via_gdrive_copy_fallback(
                                 gd_pool, mc_drive_url, temp_file, expected_size,
-                                callback_url, callback_token, task_id
+                                callback_url, callback_token, task_id,
+                                cf_workers=cfg.get("cf_workers") or [],
+                                cf_crypto_key=cfg.get("cf_crypto_key", ""),
+                                cf_hmac_key=cfg.get("cf_hmac_key", ""),
+                                cf_worker_iv=cfg.get("cf_worker_iv", "")
                             )
                         else:
                             raise mc_err
