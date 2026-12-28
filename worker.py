@@ -1109,6 +1109,24 @@ def replicate_target_g(base_url, cookie_str, drive_link, custom_links=""):
     log(f"[✓] Target G (MultiCloud) Complete -> {full_url}")
     return link_id, full_url
 
+def resolve_multicloud_fallback_stream(base_url, cookie_str, drive_link):
+    import html as _html
+    _, mc_view_url = replicate_target_g(base_url, cookie_str, drive_link)
+    log(f"[*] Fetching direct R2/CDN stream from MultiCloud fallback page: {mc_view_url}")
+    r_view = requests.get(mc_view_url, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}, timeout=20)
+    if r_view.status_code != 200:
+        raise Exception(f"MultiCloud view page returned HTTP {r_view.status_code}")
+    for pat in [
+        r"href=['\"](https://dr\d+\.multi2download\.store/d/[^'\"]+)['\"]",
+        r"href=['\"](https://reqinstant\.multicloudlinks\.com/\?[^'\"]+)['\"]",
+    ]:
+        m = re.search(pat, r_view.text)
+        if m:
+            direct_u = _html.unescape(m.group(1))
+            log(f"[✓] Extracted MultiCloud fallback stream URL: {direct_u[:75]}...")
+            return direct_u
+    raise Exception("No direct download stream URL found on MultiCloud view page")
+
 def report_telemetry_receipt(callback_url, callback_token, payload):
     log("[*] Pushing shard replication receipt to controller...")
     headers = {
@@ -1262,16 +1280,31 @@ def main():
                 callback_url, callback_token, task_id
             )
         except Exception as dl_err:
-            if any(code in str(dl_err) for code in ("HTTP 403", "HTTP 404", "HTTP 410")) and target_shard_id and resolver_url:
+            err_s = str(dl_err)
+            is_retryable_src = any(code in err_s for code in ("HTTP 403", "HTTP 404", "HTTP 410", "IncompleteRead", "ChunkedEncodingError", "Stream aborted"))
+            if is_retryable_src and target_shard_id and resolver_url:
                 log(f"[!] Source failed ({dl_err}); fetching fresh URL from DriveShare resolver and retrying...")
-                res_fresh = resolve_shard_metadata(target_shard_id, resolver_url, resolver_key)
-                source_url = res_fresh["source_url"]
-                if not existing_s3_url:
-                    existing_s3_url = res_fresh.get("existing_s3_url", "")
-                actual_size, detected_fn = stream_source_buffer(
-                    source_url, fallback_url, temp_file, expected_size,
-                    callback_url, callback_token, task_id
-                )
+                try:
+                    res_fresh = resolve_shard_metadata(target_shard_id, resolver_url, resolver_key)
+                    source_url = res_fresh["source_url"]
+                    if not existing_s3_url:
+                        existing_s3_url = res_fresh.get("existing_s3_url", "")
+                    if not mc_drive_url and res_fresh.get("drive_link"):
+                        mc_drive_url = res_fresh.get("drive_link", "")
+                    actual_size, detected_fn = stream_source_buffer(
+                        source_url, fallback_url, temp_file, expected_size,
+                        callback_url, callback_token, task_id
+                    )
+                except Exception as dl_err2:
+                    if g_cookie and mc_drive_url:
+                        log(f"[!] Fresh DriveShare source also failed ({dl_err2}); trying MultiCloud temporary fallback...")
+                        mc_stream_url = resolve_multicloud_fallback_stream(g_base_url, g_cookie, mc_drive_url)
+                        actual_size, detected_fn = stream_source_buffer(
+                            mc_stream_url, "", temp_file, expected_size,
+                            callback_url, callback_token, task_id
+                        )
+                    else:
+                        raise
             else:
                 raise
         if detected_fn and is_valid_media_filename(detected_fn):
