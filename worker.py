@@ -1495,6 +1495,7 @@ def main():
     if os.name == "nt":
         temp_file = os.path.join(os.environ.get("TEMP", "."), f"shard_{task_id}{ext}")
         
+    actual_size, detected_fn = 0, ""
     try:
         try:
             actual_size, detected_fn = stream_source_buffer(
