@@ -1281,7 +1281,7 @@ def main():
             )
         except Exception as dl_err:
             err_s = str(dl_err)
-            is_retryable_src = any(code in err_s for code in ("HTTP 403", "HTTP 404", "HTTP 410", "IncompleteRead", "ChunkedEncodingError", "Stream aborted"))
+            is_retryable_src = any(code in err_s for code in ("HTTP 403", "HTTP 404", "HTTP 410", "IncompleteRead", "ChunkedEncodingError", "Stream aborted", "Prohibited Content-Type", "below 1MB"))
             if is_retryable_src and target_shard_id and resolver_url:
                 log(f"[!] Source failed ({dl_err}); fetching fresh URL from DriveShare resolver and retrying...")
                 try:
