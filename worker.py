@@ -106,104 +106,123 @@ def stream_source_buffer(source_url, fallback_url, local_path, expected_size, ca
     raise last_err or Exception("All stream sources failed")
 
 def _download_stream(url, local_path, expected_size, callback_url, callback_token, task_id):
-    headers = {
+    base_headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
         "Accept": "*/*"
     }
-    r = None
-    last_err = None
-    for attempt in range(3):
-        try:
-            r = requests.get(url, headers=headers, stream=True, timeout=45)
-            if r.status_code in (200, 206):
-                break
-            last_err = Exception(f"Edge socket stream failed with HTTP {r.status_code}")
-            if r.status_code in (429, 500, 502, 503, 504) and attempt < 2:
-                wait_s = 3 * (attempt + 1)
-                log(f"[!] Source returned HTTP {r.status_code}; retrying in {wait_s}s ({attempt+1}/3)...")
-                time.sleep(wait_s)
-                continue
-            raise last_err
-        except requests.RequestException as re_err:
-            last_err = re_err
-            if attempt < 2:
-                wait_s = 3 * (attempt + 1)
-                log(f"[!] Source connection error ({re_err}); retrying in {wait_s}s ({attempt+1}/3)...")
-                time.sleep(wait_s)
-                continue
-            raise
-    if r is None or r.status_code not in (200, 206):
-        raise last_err or Exception("Edge socket stream failed")
-    
-    # Content-Type verification
-    c_type = (r.headers.get("Content-Type") or "").lower()
-    blocked_types = ["image/", "text/html", "text/plain", "application/json", "application/xml"]
-    if any(b in c_type for b in blocked_types):
-        raise Exception(f"Prohibited Content-Type: '{c_type}' (images and html error pages blocked)")
-
-    # Read Content-Length if expected_size was not passed or <= 0
-    if not expected_size or expected_size <= 0:
-        cl = r.headers.get("Content-Length")
-        if cl and str(cl).isdigit():
-            expected_size = int(cl)
-            
-    if expected_size > 0 and expected_size < 1024 * 1024:
-        raise Exception(f"File size ({expected_size} bytes) is below 1MB (corrupt/avatar source blocked)")
-
-    detected_fn = ""
-    cd = r.headers.get("Content-Disposition", "")
-    if cd and "filename=" in cd:
-        for part in cd.split(";"):
-            part = part.strip()
-            if part.lower().startswith("filename="):
-                fn = part.split("=", 1)[1].strip().strip('"\'')
-                if fn:
-                    detected_fn = fn
-                    break
-
-    if detected_fn and not is_valid_media_filename(detected_fn):
-        raise Exception(f"Prohibited filename extension detected: '{detected_fn}'")
-
     total_downloaded = 0
     start_time = time.time()
     last_heartbeat = start_time
-    first_chunk = True
-    
-    with open(local_path, "wb") as f:
-        for chunk in r.iter_content(chunk_size=1024 * 1024 * 2): # 2MB buffer
-            if chunk:
-                if first_chunk:
-                    first_chunk = False
-                    lower_sample = chunk[:512].lower()
-                    if b"<!doctype" in lower_sample or b"<html" in lower_sample or b"<head" in lower_sample or b"<body" in lower_sample:
-                        raise Exception("Stream aborted: received HTML error page instead of media binary")
-                    if chunk.startswith(b"\x89PNG\r\n\x1a\n") or chunk.startswith(b"\xff\xd8\xff") or (chunk.startswith(b"RIFF") and b"WEBP" in chunk[:16]):
-                        raise Exception("Stream aborted: received image file (PNG/JPEG/WEBP) instead of media")
-                
-                f.write(chunk)
-                total_downloaded += len(chunk)
-                now = time.time()
-                if now - last_heartbeat >= 3: # heartbeat every 3 seconds
-                    elapsed = now - start_time
-                    speed_mbps = (total_downloaded * 8 / (1024 * 1024)) / (elapsed if elapsed > 0 else 1)
-                    stream_pct = (total_downloaded / expected_size * 100) if expected_size > 0 else min(95.0, (total_downloaded / (300*1024*1024)) * 100)
-                    job_pct = stream_pct * 0.5 # Download is 0% -> 50% of the overall job
-                    log(f"[*] Stream Progress: {total_downloaded / (1024*1024):.1f} MB ({stream_pct:.1f}%) | Speed: {speed_mbps:.1f} Mbps")
-                    if callback_url and callback_token:
-                        try:
-                            hb_payload = {
-                                "task_id": task_id,
-                                "status": "active",
-                                "step": f"downloading source ({stream_pct:.1f}%) | {total_downloaded/(1024*1024):.1f} MB",
-                                "progress_pct": round(job_pct, 1),
-                                "speed_mbps": round(speed_mbps, 2),
-                                "bytes_streamed": total_downloaded,
-                                "file_size": expected_size or total_downloaded
-                            }
-                            requests.post(callback_url, json=hb_payload, headers={"Content-Type": "application/json", "X-API-Key": callback_token}, timeout=3)
-                        except:
-                            pass
-                    last_heartbeat = now
+    detected_fn = ""
+
+    for stream_attempt in range(4):
+        headers = dict(base_headers)
+        if total_downloaded > 0:
+            headers["Range"] = f"bytes={total_downloaded}-"
+            log(f"[*] Resuming stream from byte {total_downloaded} (attempt {stream_attempt+1}/4)...")
+
+        r = None
+        last_err = None
+        for attempt in range(3):
+            try:
+                r = requests.get(url, headers=headers, stream=True, timeout=45)
+                if r.status_code in (200, 206):
+                    break
+                last_err = Exception(f"Edge socket stream failed with HTTP {r.status_code}")
+                if r.status_code in (429, 500, 502, 503, 504) and attempt < 2:
+                    wait_s = 3 * (attempt + 1)
+                    log(f"[!] Source returned HTTP {r.status_code}; retrying in {wait_s}s ({attempt+1}/3)...")
+                    time.sleep(wait_s)
+                    continue
+                raise last_err
+            except requests.RequestException as re_err:
+                last_err = re_err
+                if attempt < 2:
+                    wait_s = 3 * (attempt + 1)
+                    log(f"[!] Source connection error ({re_err}); retrying in {wait_s}s ({attempt+1}/3)...")
+                    time.sleep(wait_s)
+                    continue
+                raise
+        if r is None or r.status_code not in (200, 206):
+            raise last_err or Exception("Edge socket stream failed")
+
+        # Content-Type verification
+        c_type = (r.headers.get("Content-Type") or "").lower()
+        blocked_types = ["image/", "text/html", "text/plain", "application/json", "application/xml"]
+        if any(b in c_type for b in blocked_types):
+            raise Exception(f"Prohibited Content-Type: '{c_type}' (images and html error pages blocked)")
+
+        # Read Content-Length if expected_size was not passed or <= 0
+        if not expected_size or expected_size <= 0:
+            cl = r.headers.get("Content-Length")
+            if cl and str(cl).isdigit():
+                expected_size = int(cl)
+
+        if expected_size > 0 and expected_size < 1024 * 1024:
+            raise Exception(f"File size ({expected_size} bytes) is below 1MB (corrupt/avatar source blocked)")
+
+        if not detected_fn:
+            cd = r.headers.get("Content-Disposition", "")
+            if cd and "filename=" in cd:
+                for part in cd.split(";"):
+                    part = part.strip()
+                    if part.lower().startswith("filename="):
+                        fn = part.split("=", 1)[1].strip().strip('"\'')
+                        if fn:
+                            detected_fn = fn
+                            break
+            if detected_fn and not is_valid_media_filename(detected_fn):
+                raise Exception(f"Prohibited filename extension detected: '{detected_fn}'")
+
+        append_mode = (total_downloaded > 0 and r.status_code == 206)
+        if not append_mode:
+            total_downloaded = 0
+        first_chunk = not append_mode
+        mode = "ab" if append_mode else "wb"
+
+        try:
+            with open(local_path, mode) as f:
+                for chunk in r.iter_content(chunk_size=1024 * 1024 * 2): # 2MB buffer
+                    if chunk:
+                        if first_chunk:
+                            first_chunk = False
+                            lower_sample = chunk[:512].lower()
+                            if b"<!doctype" in lower_sample or b"<html" in lower_sample or b"<head" in lower_sample or b"<body" in lower_sample:
+                                raise Exception("Stream aborted: received HTML error page instead of media binary")
+                            if chunk.startswith(b"\x89PNG\r\n\x1a\n") or chunk.startswith(b"\xff\xd8\xff") or (chunk.startswith(b"RIFF") and b"WEBP" in chunk[:16]):
+                                raise Exception("Stream aborted: received image file (PNG/JPEG/WEBP) instead of media")
+
+                        f.write(chunk)
+                        total_downloaded += len(chunk)
+                        now = time.time()
+                        if now - last_heartbeat >= 3: # heartbeat every 3 seconds
+                            elapsed = now - start_time
+                            speed_mbps = (total_downloaded * 8 / (1024 * 1024)) / (elapsed if elapsed > 0 else 1)
+                            stream_pct = (total_downloaded / expected_size * 100) if expected_size > 0 else min(95.0, (total_downloaded / (300*1024*1024)) * 100)
+                            job_pct = stream_pct * 0.5 # Download is 0% -> 50% of the overall job
+                            log(f"[*] Stream Progress: {total_downloaded / (1024*1024):.1f} MB ({stream_pct:.1f}%) | Speed: {speed_mbps:.1f} Mbps")
+                            if callback_url and callback_token:
+                                try:
+                                    hb_payload = {
+                                        "task_id": task_id,
+                                        "status": "active",
+                                        "step": f"downloading source ({stream_pct:.1f}%) | {total_downloaded/(1024*1024):.1f} MB",
+                                        "progress_pct": round(job_pct, 1),
+                                        "speed_mbps": round(speed_mbps, 2),
+                                        "bytes_streamed": total_downloaded,
+                                        "file_size": expected_size or total_downloaded
+                                    }
+                                    requests.post(callback_url, json=hb_payload, headers={"Content-Type": "application/json", "X-API-Key": callback_token}, timeout=3)
+                                except:
+                                    pass
+                            last_heartbeat = now
+            break
+        except (requests.exceptions.ChunkedEncodingError, requests.exceptions.ConnectionError, requests.exceptions.ReadTimeout) as stream_err:
+            if stream_attempt < 3:
+                log(f"[!] Stream interrupted at {total_downloaded} bytes ({stream_err}); resuming in 3s ({stream_attempt+1}/4)...")
+                time.sleep(3)
+                continue
+            raise
     
     if total_downloaded < 1024 * 1024:
         try:
@@ -1237,10 +1256,24 @@ def main():
         temp_file = os.path.join(os.environ.get("TEMP", "."), f"shard_{task_id}{ext}")
         
     try:
-        actual_size, detected_fn = stream_source_buffer(
-            source_url, fallback_url, temp_file, expected_size,
-            callback_url, callback_token, task_id
-        )
+        try:
+            actual_size, detected_fn = stream_source_buffer(
+                source_url, fallback_url, temp_file, expected_size,
+                callback_url, callback_token, task_id
+            )
+        except Exception as dl_err:
+            if any(code in str(dl_err) for code in ("HTTP 403", "HTTP 404", "HTTP 410")) and target_shard_id and resolver_url:
+                log(f"[!] Source failed ({dl_err}); fetching fresh URL from DriveShare resolver and retrying...")
+                res_fresh = resolve_shard_metadata(target_shard_id, resolver_url, resolver_key)
+                source_url = res_fresh["source_url"]
+                if not existing_s3_url:
+                    existing_s3_url = res_fresh.get("existing_s3_url", "")
+                actual_size, detected_fn = stream_source_buffer(
+                    source_url, fallback_url, temp_file, expected_size,
+                    callback_url, callback_token, task_id
+                )
+            else:
+                raise
         if detected_fn and is_valid_media_filename(detected_fn):
             filename = detected_fn
             log(f"[*] Resolved stream filename from headers: {filename}")
